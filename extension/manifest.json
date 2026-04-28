@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "ChatGPT Conversation Exporter",
+  "version": "1.0.0",
+  "description": "Export the active ChatGPT conversation as TXT and JSON.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "downloads"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ChatGPT Exporter"
+  },
+  "background": {
+    "service_worker": "service_worker.js"
+  }
+}
