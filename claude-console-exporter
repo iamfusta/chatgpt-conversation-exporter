@@ -1,0 +1,762 @@
+/*
+  Claude.ai Conversation Exporter - DOM Scanner + Debug v1
+
+  Usage:
+  1. Open a Claude conversation in browser.
+  2. Press F12 / Ctrl+Shift+J.
+  3. Paste this whole script into Console.
+  4. Press Enter.
+
+  Output:
+  - claude_export_YYYYMMDD_HHMMSS.txt
+  - claude_export_YYYYMMDD_HHMMSS.md
+  - claude_export_YYYYMMDD_HHMMSS.json
+  - claude_export_YYYYMMDD_HHMMSS_debug.json
+
+  Stop manually:
+    window.__CLAUDE_EXPORT_STOP__ = true
+*/
+
+(async () => {
+  window.__CLAUDE_EXPORT_STOP__ = false;
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const CONFIG = {
+    stepRatio: 0.65,
+    minStepPx: 700,
+    waitMs: 500,
+    maxRounds: 2500,
+    visibilityBufferPx: 2500,
+    debugMode: true,
+    previewChars: 160
+  };
+
+  const debugLog = [];
+
+  const MESSAGE_SELECTORS = [
+    '[data-testid="user-message"]',
+    '[data-testid="assistant-message"]',
+    '[data-testid*="user"]',
+    '[data-testid*="assistant"]',
+    '[class*="font-user-message"]',
+    '[class*="font-claude-message"]',
+    '.font-user-message',
+    '.font-claude-message',
+    '.prose',
+    'article',
+    'main article',
+    'main [class*="message"]',
+    'main [data-testid]'
+  ];
+
+  const IGNORE_EXACT = new Set([
+    '',
+    'Claude',
+    'New chat',
+    'Projects',
+    'Recents',
+    'Settings',
+    'Upgrade',
+    'Retry',
+    'Copy',
+    'Share',
+    'Edit',
+    'Like',
+    'Dislike'
+  ]);
+
+  function normalizeText(text) {
+    return (text || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\s+\n/g, '\n')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function preview(text, n = CONFIG.previewChars) {
+    return normalizeText(text)
+      .slice(0, n)
+      .replace(/\s+/g, ' ');
+  }
+
+  function logDebug(label, data = {}) {
+    const item = {
+      time: new Date().toISOString(),
+      label,
+      ...data
+    };
+
+    debugLog.push(item);
+
+    if (CONFIG.debugMode) {
+      console.log(`[DEBUG] ${label}`, data);
+    }
+  }
+
+  function hashText(str) {
+    let h1 = 0xdeadbeef;
+    let h2 = 0x41c6ce57;
+
+    for (let i = 0, ch; i < str.length; i++) {
+      ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+
+    h1 =
+      Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+      Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+
+    h2 =
+      Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+      Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+
+    return String(4294967296 * (2097151 & h2) + (h1 >>> 0));
+  }
+
+  function getDomPath(el) {
+    if (!el || !el.parentElement) return el?.tagName || 'unknown';
+
+    const parts = [];
+
+    while (el && el.nodeType === Node.ELEMENT_NODE && parts.length < 8) {
+      let part = el.tagName.toLowerCase();
+
+      if (el.id) {
+        part += `#${el.id}`;
+        parts.unshift(part);
+        break;
+      }
+
+      if (typeof el.className === 'string' && el.className.trim()) {
+        const cls = el.className
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 3)
+          .join('.');
+
+        if (cls) part += `.${cls}`;
+      }
+
+      const parent = el.parentElement;
+
+      if (parent) {
+        const same = Array.from(parent.children)
+          .filter((child) => child.tagName === el.tagName);
+
+        if (same.length > 1) {
+          part += `:nth-of-type(${same.indexOf(el) + 1})`;
+        }
+      }
+
+      parts.unshift(part);
+      el = parent;
+    }
+
+    return parts.join(' > ');
+  }
+
+  function analyzeSelectors() {
+    const result = {};
+
+    for (const selector of MESSAGE_SELECTORS) {
+      const nodes = Array.from(document.querySelectorAll(selector));
+      const texts = nodes
+        .map((node) => normalizeText(node.innerText || node.textContent || ''))
+        .filter(Boolean);
+
+      result[selector] = {
+        total: nodes.length,
+        nonEmpty: texts.length,
+        firstPreview: texts[0] ? preview(texts[0]) : '',
+        lastPreview: texts[texts.length - 1] ? preview(texts[texts.length - 1]) : ''
+      };
+    }
+
+    return result;
+  }
+
+  function detectRole(node, text) {
+    const combined = [
+      node.getAttribute('data-testid') || '',
+      node.getAttribute('aria-label') || '',
+      node.className || '',
+      node.closest('[data-testid]')?.getAttribute('data-testid') || '',
+      node.closest('[class]')?.className || ''
+    ].join(' ').toLowerCase();
+
+    if (combined.includes('user')) return 'user';
+    if (combined.includes('human')) return 'user';
+
+    if (combined.includes('assistant')) return 'assistant';
+    if (combined.includes('claude')) return 'assistant';
+    if (combined.includes('prose')) return 'assistant';
+
+    // Heuristic fallback:
+    // Claude assistant messages are often longer and formatted as prose/code.
+    // User messages are often shorter and sometimes in user-message containers.
+    if (text.length > 1000) return 'assistant';
+
+    return 'unknown';
+  }
+
+  function cleanTextFromNode(node) {
+    const clone = node.cloneNode(true);
+
+    const removeSelectors = [
+      'button',
+      'svg',
+      'nav',
+      'aside',
+      'header',
+      'footer',
+      '[role="button"]',
+      '[aria-label*="Copy"]',
+      '[aria-label*="copy"]',
+      '[aria-label*="Edit"]',
+      '[aria-label*="edit"]',
+      '[aria-label*="Retry"]',
+      '[aria-label*="retry"]',
+      '[aria-label*="Share"]',
+      '[aria-label*="share"]',
+      '[data-testid*="copy"]',
+      '[data-testid*="feedback"]',
+      '[data-testid*="action"]'
+    ];
+
+    for (const selector of removeSelectors) {
+      clone.querySelectorAll(selector).forEach((x) => x.remove());
+    }
+
+    return normalizeText(clone.innerText || clone.textContent || '');
+  }
+
+  function getCandidateMessageNodes() {
+    const set = new Set();
+
+    for (const selector of MESSAGE_SELECTORS) {
+      document.querySelectorAll(selector).forEach((node) => {
+        const text = cleanTextFromNode(node);
+
+        if (!text) return;
+        if (IGNORE_EXACT.has(text)) return;
+
+        // Avoid capturing huge page/sidebar containers.
+        if (text.length > 0 && text.length < 200000) {
+          set.add(node);
+        }
+      });
+    }
+
+    // Fallback: scan main children if selectors fail.
+    if (set.size === 0) {
+      const main = document.querySelector('main') || document.body;
+      const fallbackNodes = Array.from(main.querySelectorAll('div, article, section'))
+        .filter((node) => {
+          const text = cleanTextFromNode(node);
+          if (!text || IGNORE_EXACT.has(text)) return false;
+
+          const rect = node.getBoundingClientRect();
+
+          return (
+            text.length > 20 &&
+            text.length < 200000 &&
+            rect.height > 20 &&
+            rect.width > 100
+          );
+        });
+
+      fallbackNodes.forEach((node) => set.add(node));
+    }
+
+    return Array.from(set);
+  }
+
+  function findScrollContainer() {
+    const candidates = Array.from(document.querySelectorAll('main, div, section, body, html'));
+
+    const scored = candidates
+      .map((el) => {
+        const style = window.getComputedStyle(el);
+        const scrollable = el.scrollHeight > el.clientHeight + 300;
+        const text = normalizeText(el.innerText || el.textContent || '');
+
+        let messageScore = 0;
+
+        for (const selector of MESSAGE_SELECTORS) {
+          messageScore += el.querySelectorAll(selector).length;
+        }
+
+        const score =
+          (scrollable ? 100000000 : 0) +
+          messageScore * 100000 +
+          Math.min(text.length, 100000) +
+          el.scrollHeight;
+
+        return {
+          el,
+          score,
+          tag: el.tagName,
+          id: el.id || '',
+          className: typeof el.className === 'string' ? el.className.slice(0, 180) : '',
+          scrollTop: Math.round(el.scrollTop),
+          scrollHeight: Math.round(el.scrollHeight),
+          clientHeight: Math.round(el.clientHeight),
+          messageScore,
+          overflowY: style.overflowY,
+          domPath: getDomPath(el)
+        };
+      })
+      .filter((x) => x.scrollHeight > x.clientHeight)
+      .sort((a, b) => b.score - a.score);
+
+    logDebug('scroll_container_candidates', {
+      count: scored.length,
+      top10: scored.slice(0, 10).map(({ el, ...rest }) => rest)
+    });
+
+    if (!scored.length) {
+      console.warn('No scroll container found. Falling back to document.scrollingElement.');
+      return document.scrollingElement || document.documentElement;
+    }
+
+    console.log('Selected scroll container:', scored[0]);
+    return scored[0].el;
+  }
+
+  function getScrollTop(container) {
+    if (container === document.body || container === document.documentElement) {
+      return window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0;
+    }
+
+    return container.scrollTop;
+  }
+
+  function setScrollTop(container, value) {
+    const target = Math.max(0, Math.round(value));
+
+    if (container === document.body || container === document.documentElement) {
+      window.scrollTo(0, target);
+      document.documentElement.scrollTop = target;
+      document.body.scrollTop = target;
+    } else {
+      container.scrollTop = target;
+    }
+  }
+
+  function getMaxScrollTop(container) {
+    return Math.max(0, container.scrollHeight - container.clientHeight);
+  }
+
+  function getContainerRect(container) {
+    if (container === document.body || container === document.documentElement) {
+      return {
+        top: 0,
+        bottom: window.innerHeight,
+        height: window.innerHeight
+      };
+    }
+
+    return container.getBoundingClientRect();
+  }
+
+  function getStepPx(container) {
+    const h = container.clientHeight || window.innerHeight || 1000;
+    return Math.max(CONFIG.minStepPx, Math.floor(h * CONFIG.stepRatio));
+  }
+
+  function extractVisibleMessages(container) {
+    const nodes = getCandidateMessageNodes();
+    const containerRect = getContainerRect(container);
+    const scrollTop = getScrollTop(container);
+    const buffer = CONFIG.visibilityBufferPx;
+
+    const messages = [];
+
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect();
+
+      const visibleEnough =
+        rect.bottom >= containerRect.top - buffer &&
+        rect.top <= containerRect.bottom + buffer;
+
+      if (!visibleEnough) continue;
+
+      const text = cleanTextFromNode(node);
+
+      if (!text) continue;
+      if (IGNORE_EXACT.has(text)) continue;
+
+      // Avoid sidebar or page-level duplicated containers.
+      const tooGeneric =
+        text.includes('Recents') &&
+        text.includes('Projects') &&
+        text.includes('New chat');
+
+      if (tooGeneric) continue;
+
+      const role = detectRole(node, text);
+      const absTop = Math.round(scrollTop + rect.top - containerRect.top);
+
+      messages.push({
+        role,
+        text,
+        hash: hashText(text),
+        textLength: text.length,
+        absTop,
+        scrollTop: Math.round(scrollTop),
+        rectTop: Math.round(rect.top),
+        rectBottom: Math.round(rect.bottom),
+        selectorHint: node.getAttribute('data-testid') || node.className || node.tagName,
+        domPath: getDomPath(node),
+        preview: preview(text)
+      });
+    }
+
+    // Remove parent containers that contain smaller message nodes.
+    // If one node's text fully contains another's text and is much longer, prefer the smaller one.
+    const filtered = messages.filter((m, idx) => {
+      for (let j = 0; j < messages.length; j++) {
+        if (idx === j) continue;
+
+        const other = messages[j];
+
+        if (
+          m.text.length > other.text.length * 1.8 &&
+          m.text.includes(other.text.slice(0, Math.min(200, other.text.length))) &&
+          Math.abs(m.absTop - other.absTop) < 200
+        ) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+
+    return filtered;
+  }
+
+  function addToMap(map, messages) {
+    let added = 0;
+    let updated = 0;
+
+    for (const msg of messages) {
+      const posBucket = Math.round(msg.absTop / 2000);
+
+      const key = [
+        msg.role,
+        msg.hash,
+        msg.textLength,
+        posBucket
+      ].join('|');
+
+      if (!map.has(key)) {
+        map.set(key, {
+          role: msg.role,
+          text: msg.text,
+          hash: msg.hash,
+          textLength: msg.textLength,
+          absTop: msg.absTop,
+          firstSeenScrollTop: msg.scrollTop,
+          lastSeenScrollTop: msg.scrollTop,
+          selectorHint: String(msg.selectorHint).slice(0, 300),
+          domPath: msg.domPath,
+          seenCount: 1
+        });
+
+        added++;
+      } else {
+        const old = map.get(key);
+        old.lastSeenScrollTop = msg.scrollTop;
+        old.seenCount++;
+        updated++;
+      }
+    }
+
+    return { added, updated };
+  }
+
+  function downloadFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    setTimeout(() => URL.revokeObjectURL(url), 2500);
+  }
+
+  function stamp() {
+    const d = new Date();
+
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+
+    return `${yyyy}${mm}${dd}_${hh}${mi}${ss}`;
+  }
+
+  function roleLabel(role) {
+    if (role === 'user') return 'USER';
+    if (role === 'assistant') return 'ASSISTANT';
+    return String(role || 'UNKNOWN').toUpperCase();
+  }
+
+  async function scan() {
+    console.log('Claude exporter started.');
+    console.log('Stop manually with: window.__CLAUDE_EXPORT_STOP__ = true');
+
+    const selectorAnalysisBefore = analyzeSelectors();
+    console.log('Selector analysis before scan:', selectorAnalysisBefore);
+    logDebug('selector_analysis_before', selectorAnalysisBefore);
+
+    const container = findScrollContainer();
+    const collected = new Map();
+
+    const maxTop = getMaxScrollTop(container);
+    const stepPx = getStepPx(container);
+
+    console.log('Initial scroll info:', {
+      scrollTop: getScrollTop(container),
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+      maxScrollTop: maxTop,
+      stepPx
+    });
+
+    logDebug('selected_container', {
+      domPath: getDomPath(container),
+      tag: container.tagName,
+      id: container.id || '',
+      className: typeof container.className === 'string' ? container.className.slice(0, 500) : '',
+      scrollTop: Math.round(getScrollTop(container)),
+      scrollHeight: Math.round(container.scrollHeight),
+      clientHeight: Math.round(container.clientHeight),
+      maxScrollTop: Math.round(maxTop),
+      stepPx
+    });
+
+    // First collect current viewport.
+    let visibleNow = extractVisibleMessages(container);
+    let initialAdd = addToMap(collected, visibleNow);
+
+    console.log(
+      `[INITIAL VIEW] visible=${visibleNow.length} added=${initialAdd.added} total=${collected.size}`
+    );
+
+    if (visibleNow.length) {
+      console.log('  first:', `[${visibleNow[0].role}] ${visibleNow[0].preview}`);
+      console.log('  last :', `[${visibleNow[visibleNow.length - 1].role}] ${visibleNow[visibleNow.length - 1].preview}`);
+    }
+
+    // Go to bottom.
+    setScrollTop(container, maxTop);
+    await sleep(1000);
+
+    let stuckRounds = 0;
+    let lastScrollTop = getScrollTop(container);
+
+    for (let round = 1; round <= CONFIG.maxRounds; round++) {
+      if (window.__CLAUDE_EXPORT_STOP__) {
+        console.warn('Stopped manually.');
+        break;
+      }
+
+      const current = getScrollTop(container);
+      const visible = extractVisibleMessages(container);
+      const result = addToMap(collected, visible);
+
+      console.log(
+        `[CLAUDE SCAN ${round}] scroll=${Math.round(current)}/${Math.round(maxTop)} visible=${visible.length} added=${result.added} updated=${result.updated} total=${collected.size}`
+      );
+
+      if (round % 10 === 0 || result.added > 0) {
+        console.log('  first:', visible[0] ? `[${visible[0].role}] ${visible[0].preview}` : 'none');
+        console.log('  last :', visible[visible.length - 1] ? `[${visible[visible.length - 1].role}] ${visible[visible.length - 1].preview}` : 'none');
+      }
+
+      logDebug('scan_round', {
+        round,
+        scrollTop: Math.round(current),
+        maxTop: Math.round(maxTop),
+        visibleCount: visible.length,
+        added: result.added,
+        updated: result.updated,
+        total: collected.size,
+        firstPreview: visible[0]?.preview || '',
+        lastPreview: visible[visible.length - 1]?.preview || ''
+      });
+
+      if (current <= 0) {
+        await sleep(700);
+
+        const topVisible = extractVisibleMessages(container);
+        const topResult = addToMap(collected, topVisible);
+
+        console.log(
+          `[TOP FINAL] visible=${topVisible.length} added=${topResult.added} updated=${topResult.updated} total=${collected.size}`
+        );
+
+        break;
+      }
+
+      const target = Math.max(0, current - stepPx);
+      setScrollTop(container, target);
+
+      await sleep(CONFIG.waitMs);
+
+      const after = getScrollTop(container);
+
+      if (Math.abs(after - lastScrollTop) < 5) {
+        stuckRounds++;
+      } else {
+        stuckRounds = 0;
+      }
+
+      if (stuckRounds >= 12) {
+        console.warn('Scroll seems stuck. Stopping scan.');
+        logDebug('stuck_stop', {
+          round,
+          lastScrollTop,
+          after,
+          target
+        });
+        break;
+      }
+
+      lastScrollTop = after;
+    }
+
+    const messages = Array.from(collected.values())
+      .sort((a, b) => a.absTop - b.absTop)
+      .map((msg, index) => ({
+        index,
+        role: msg.role,
+        text: msg.text,
+        textLength: msg.textLength,
+        hash: msg.hash,
+        absTop: msg.absTop,
+        seenCount: msg.seenCount,
+        selectorHint: msg.selectorHint,
+        domPath: msg.domPath
+      }));
+
+    const meta = {
+      exportedAt: new Date().toISOString(),
+      pageTitle: document.title,
+      pageUrl: location.href,
+      messageCount: messages.length,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+      maxScrollTop: getMaxScrollTop(container),
+      stepPx,
+      mode: 'claude-dom-scanner'
+    };
+
+    const txt = messages
+      .map((msg) => `${roleLabel(msg.role)}:\n${msg.text}\n`)
+      .join('\n---\n\n');
+
+    const md = [
+      '# Claude Conversation Export',
+      '',
+      `- Exported at: ${meta.exportedAt}`,
+      `- Message count: ${meta.messageCount}`,
+      `- Page title: ${meta.pageTitle}`,
+      `- Page URL: ${meta.pageUrl}`,
+      '',
+      '---',
+      '',
+      ...messages.map((msg) => [
+        `## ${msg.index + 1}. ${roleLabel(msg.role)}`,
+        '',
+        msg.text,
+        '',
+        '---',
+        ''
+      ].join('\n'))
+    ].join('\n');
+
+    const debugReport = {
+      meta,
+      selectorAnalysisBefore,
+      selectorAnalysisAfter: analyzeSelectors(),
+      selectedContainer: {
+        domPath: getDomPath(container),
+        tag: container.tagName,
+        id: container.id || '',
+        className: typeof container.className === 'string' ? container.className.slice(0, 500) : '',
+        scrollTop: Math.round(getScrollTop(container)),
+        scrollHeight: Math.round(container.scrollHeight),
+        clientHeight: Math.round(container.clientHeight),
+        maxScrollTop: Math.round(getMaxScrollTop(container))
+      },
+      debugLog
+    };
+
+    const base = `claude_export_${stamp()}`;
+
+    downloadFile(
+      `${base}.txt`,
+      txt,
+      'text/plain;charset=utf-8'
+    );
+
+    downloadFile(
+      `${base}.md`,
+      md,
+      'text/markdown;charset=utf-8'
+    );
+
+    downloadFile(
+      `${base}.json`,
+      JSON.stringify({ meta, messages }, null, 2),
+      'application/json;charset=utf-8'
+    );
+
+    downloadFile(
+      `${base}_debug.json`,
+      JSON.stringify(debugReport, null, 2),
+      'application/json;charset=utf-8'
+    );
+
+    console.log('Claude export completed.');
+    console.log('Message count:', messages.length);
+    console.log('First 5:', messages.slice(0, 5));
+    console.log('Last 5:', messages.slice(-5));
+    console.log('Base filename:', base);
+  }
+
+  try {
+    await scan();
+  } catch (err) {
+    console.error('Claude exporter failed:', err);
+
+    const failReport = {
+      exportedAt: new Date().toISOString(),
+      error: {
+        name: err?.name || 'Error',
+        message: err?.message || String(err),
+        stack: err?.stack || ''
+      },
+      debugLog,
+      selectorAnalysis: analyzeSelectors()
+    };
+
+    downloadFile(
+      `claude_export_failed_debug_${stamp()}.json`,
+      JSON.stringify(failReport, null, 2),
+      'application/json;charset=utf-8'
+    );
+  }
+})();
