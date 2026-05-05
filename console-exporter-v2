@@ -1,0 +1,280 @@
+/*
+  ChatGPT Full Conversation Exporter - Virtualized DOM Scanner
+
+  Purpose:
+  ChatGPT long conversations may not keep all messages in the DOM at once.
+  This script scrolls through the conversation and collects messages progressively.
+
+  Usage:
+  1. Open the ChatGPT conversation.
+  2. Open DevTools Console.
+  3. Paste this whole script.
+  4. Press Enter.
+*/
+
+(async () => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const CONFIG = {
+    stepPx: 1800,          // scroll step size
+    waitMs: 450,           // wait after each scroll
+    maxRounds: 2000,       // safety limit
+    direction: 'up',       // bottom to top
+    minTextLength: 1
+  };
+
+  const IGNORE_EXACT = new Set([
+    'Document',
+    'Thinking',
+    'Searching',
+    'Analyzing'
+  ]);
+
+  function normalizeText(text) {
+    return (text || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\s+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function shortHash(str) {
+    let hash = 0;
+    const s = str.slice(0, 5000);
+    for (let i = 0; i < s.length; i++) {
+      hash = ((hash << 5) - hash) + s.charCodeAt(i);
+      hash |= 0;
+    }
+    return String(hash);
+  }
+
+  function findScrollContainer() {
+    const candidates = Array.from(document.querySelectorAll('main, div, section, body, html'));
+
+    const scored = candidates
+      .map((el) => {
+        const messageCount = el.querySelectorAll('[data-message-author-role]').length;
+        const scrollable = el.scrollHeight > el.clientHeight + 500;
+
+        return {
+          el,
+          score:
+            (scrollable ? 100000 : 0) +
+            messageCount * 1000 +
+            el.scrollHeight,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          messageCount,
+          tag: el.tagName,
+          className: el.className
+        };
+      })
+      .filter((x) => x.scrollHeight > x.clientHeight && x.messageCount > 0)
+      .sort((a, b) => b.score - a.score);
+
+    if (!scored.length) {
+      console.warn('No scroll container found. Falling back to document.scrollingElement.');
+      return document.scrollingElement || document.documentElement;
+    }
+
+    console.log('Selected scroll container:', scored[0]);
+    return scored[0].el;
+  }
+
+  function extractVisibleMessages(container) {
+    const roleNodes = Array.from(document.querySelectorAll('[data-message-author-role]'));
+
+    const containerRect = container.getBoundingClientRect();
+
+    const messages = roleNodes
+      .map((node) => {
+        const rect = node.getBoundingClientRect();
+
+        const visibleEnough =
+          rect.bottom >= containerRect.top - 1000 &&
+          rect.top <= containerRect.bottom + 1000;
+
+        if (!visibleEnough) return null;
+
+        const role = node.getAttribute('data-message-author-role') || 'unknown';
+        const text = normalizeText(node.innerText || node.textContent || '');
+
+        if (!text) return null;
+        if (text.length < CONFIG.minTextLength) return null;
+        if (IGNORE_EXACT.has(text)) return null;
+
+        return {
+          role,
+          text,
+          top: rect.top,
+          bottom: rect.bottom,
+          scrollTop: container.scrollTop
+        };
+      })
+      .filter(Boolean);
+
+    return messages;
+  }
+
+  function addMessagesToMap(map, messages) {
+    let added = 0;
+
+    for (const message of messages) {
+      const key = [
+        message.role,
+        shortHash(message.text),
+        message.text.length,
+        message.text.slice(0, 80)
+      ].join('|');
+
+      if (!map.has(key)) {
+        map.set(key, {
+          ...message,
+          firstSeenScrollTop: message.scrollTop,
+          lastSeenScrollTop: message.scrollTop
+        });
+        added++;
+      } else {
+        const existing = map.get(key);
+        existing.lastSeenScrollTop = message.scrollTop;
+      }
+    }
+
+    return added;
+  }
+
+  function downloadFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  function stamp() {
+    const d = new Date();
+
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+
+    return `${yyyy}${mm}${dd}_${hh}${mi}${ss}`;
+  }
+
+  async function scanConversation() {
+    const container = findScrollContainer();
+    const collected = new Map();
+
+    // Start from bottom.
+    container.scrollTop = container.scrollHeight;
+    window.scrollTo(0, document.body.scrollHeight);
+    await sleep(1500);
+
+    console.log('Starting scan...');
+    console.log({
+      scrollTop: container.scrollTop,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight
+    });
+
+    let previousScrollTop = null;
+    let stuckRounds = 0;
+
+    for (let round = 1; round <= CONFIG.maxRounds; round++) {
+      const visible = extractVisibleMessages(container);
+      const added = addMessagesToMap(collected, visible);
+
+      console.log(
+        `[SCAN ${round}] scrollTop=${Math.round(container.scrollTop)} visible=${visible.length} added=${added} total=${collected.size}`
+      );
+
+      if (container.scrollTop <= 0) {
+        // collect once more at the very top
+        await sleep(1000);
+        const topVisible = extractVisibleMessages(container);
+        const topAdded = addMessagesToMap(collected, topVisible);
+
+        console.log(
+          `[TOP FINAL] visible=${topVisible.length} added=${topAdded} total=${collected.size}`
+        );
+
+        break;
+      }
+
+      previousScrollTop = container.scrollTop;
+
+      container.scrollTop = Math.max(0, container.scrollTop - CONFIG.stepPx);
+      window.scrollTo(0, 0);
+
+      await sleep(CONFIG.waitMs);
+
+      if (Math.abs(container.scrollTop - previousScrollTop) < 5) {
+        stuckRounds++;
+      } else {
+        stuckRounds = 0;
+      }
+
+      if (stuckRounds >= 10) {
+        console.warn('Scroll seems stuck. Stopping scan.');
+        break;
+      }
+    }
+
+    const messages = Array.from(collected.values())
+      .sort((a, b) => a.firstSeenScrollTop - b.firstSeenScrollTop)
+      .map((message, index) => ({
+        index,
+        role: message.role,
+        text: message.text,
+        firstSeenScrollTop: message.firstSeenScrollTop
+      }));
+
+    console.log('Scan completed.');
+    console.log('Total collected messages:', messages.length);
+    console.log('First 5:', messages.slice(0, 5));
+    console.log('Last 5:', messages.slice(-5));
+
+    const txt = messages
+      .map((message) => `${message.role.toUpperCase()}:\n${message.text}\n`)
+      .join('\n---\n\n');
+
+    const meta = {
+      exportedAt: new Date().toISOString(),
+      pageTitle: document.title,
+      pageUrl: location.href,
+      messageCount: messages.length,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+      stepPx: CONFIG.stepPx,
+      waitMs: CONFIG.waitMs
+    };
+
+    const base = `chat_export_${stamp()}`;
+
+    downloadFile(
+      `${base}.txt`,
+      txt,
+      'text/plain;charset=utf-8'
+    );
+
+    downloadFile(
+      `${base}.json`,
+      JSON.stringify({ meta, messages }, null, 2),
+      'application/json;charset=utf-8'
+    );
+
+    console.log(`Export completed. Clean message count: ${messages.length}`);
+  }
+
+  await scanConversation();
+})();
