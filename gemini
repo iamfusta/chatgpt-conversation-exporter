@@ -1,0 +1,936 @@
+/*
+  Gemini Conversation Exporter SAFE v5
+
+  Fix over V4:
+  - Correct container remains: INFINITE-SCROLLER / chat-history.
+  - Removes duplicate assistant blocks:
+      model-response: "Gemini şunu dedi: ..."
+      message-content: "..."
+    If both exist, keeps the cleaner message-content version.
+  - Strips visible Gemini UI prefixes:
+      "Gemini şunu dedi:"
+      "Siz şunu dediniz:"
+  - No clicks, no menu opening.
+
+  Stop:
+    window.__GEMINI_EXPORT_STOP__ = true
+*/
+
+(async () => {
+  window.__GEMINI_EXPORT_STOP__ = false;
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const CONFIG = {
+    stepPx: 520,
+    waitMs: 500,
+    maxRounds: 5000,
+    visibilityBufferPx: 1800,
+    minTextLength: 2,
+    maxTextLength: 300000,
+    exportDebug: true,
+    previewChars: 180,
+    stickyShortTextLimit: 120,
+    stickySeenLimit: 20,
+    maxUserSaidCountPerBlock: 3,
+    maxReasonableSingleBlockLength: 60000,
+    duplicateAbsTopTolerance: 90
+  };
+
+  const debugLog = [];
+
+  const NOISE_EXACT = new Set([
+    '',
+    'Gemini',
+    'New chat',
+    'Yeni sohbet',
+    'Recent',
+    'Son',
+    'Settings',
+    'Ayarlar',
+    'Help',
+    'Yardım',
+    'Copy',
+    'Kopyala',
+    'Share',
+    'Paylaş',
+    'Edit',
+    'Düzenle',
+    'Like',
+    'Dislike',
+    'Listen',
+    'Dinle',
+    'More',
+    'Daha fazla'
+  ]);
+
+  function log(label, data = {}) {
+    const item = {
+      time: new Date().toISOString(),
+      label,
+      ...data
+    };
+    debugLog.push(item);
+    console.log(`[${label}]`, data);
+  }
+
+  function normalizeText(text) {
+    return (text || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\u200b/g, '')
+      .replace(/\s+\n/g, '\n')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{4,}/g, '\n\n\n')
+      .trim();
+  }
+
+  function stripGeminiPrefixes(text) {
+    return normalizeText(text)
+      .replace(/^Gemini\s*şunu\s*dedi:\s*/i, '')
+      .replace(/^Siz\s*şunu\s*dediniz:\s*/i, '')
+      .trim();
+  }
+
+  function canonicalForDedupe(text) {
+    return stripGeminiPrefixes(text)
+      .toLowerCase()
+      .replace(/\s+/g, '')
+      .replace(/[.,;:!?'"`´’‘“”()[\]{}<>_\-–—]/g, '')
+      .slice(0, 20000);
+  }
+
+  function preview(text) {
+    return normalizeText(text).slice(0, CONFIG.previewChars).replace(/\s+/g, ' ');
+  }
+
+  function countPhrase(text, phrase) {
+    return (normalizeText(text).match(new RegExp(phrase, 'g')) || []).length;
+  }
+
+  function isNoiseText(text) {
+    const t = normalizeText(text);
+    if (!t) return true;
+    if (NOISE_EXACT.has(t)) return true;
+    if (t.length < CONFIG.minTextLength) return true;
+    if (t.length > CONFIG.maxTextLength) return true;
+
+    return (
+      /^copy$/i.test(t) ||
+      /^kopyala$/i.test(t) ||
+      /^share$/i.test(t) ||
+      /^paylaş$/i.test(t) ||
+      /^edit$/i.test(t) ||
+      /^düzenle$/i.test(t) ||
+      /^Promise\s*\{<pending>\}$/i.test(t)
+    );
+  }
+
+  function hashText(str) {
+    let h1 = 0xdeadbeef;
+    let h2 = 0x41c6ce57;
+
+    for (let i = 0, ch; i < str.length; i++) {
+      ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+
+    h1 =
+      Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+      Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+
+    h2 =
+      Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+      Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+
+    return String(4294967296 * (2097151 & h2) + (h1 >>> 0));
+  }
+
+  function getDomPath(el) {
+    if (!el || !el.parentElement) return el?.tagName || 'unknown';
+
+    const parts = [];
+
+    while (el && el.nodeType === Node.ELEMENT_NODE && parts.length < 10) {
+      let part = el.tagName.toLowerCase();
+
+      if (el.id) {
+        part += `#${el.id}`;
+        parts.unshift(part);
+        break;
+      }
+
+      if (typeof el.className === 'string' && el.className.trim()) {
+        const cls = el.className
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 3)
+          .join('.');
+        if (cls) part += `.${cls}`;
+      }
+
+      const parent = el.parentElement;
+      if (parent) {
+        const same = Array.from(parent.children)
+          .filter((child) => child.tagName === el.tagName);
+        if (same.length > 1) part += `:nth-of-type(${same.indexOf(el) + 1})`;
+      }
+
+      parts.unshift(part);
+      el = parent;
+    }
+
+    return parts.join(' > ');
+  }
+
+  function attrClassText(el) {
+    if (!el) return '';
+
+    return [
+      el.tagName || '',
+      el.id || '',
+      el.className || '',
+      el.getAttribute?.('data-testid') || '',
+      el.getAttribute?.('data-test-id') || '',
+      el.getAttribute?.('aria-label') || '',
+      el.getAttribute?.('role') || ''
+    ].join(' ').toLowerCase();
+  }
+
+  function isBadLocalUserScrollContainer(el) {
+    const s = attrClassText(el);
+    const path = getDomPath(el).toLowerCase();
+
+    return (
+      s.includes('query-text') ||
+      s.includes('user-query-bubble') ||
+      s.includes('collapsed') ||
+      path.includes('user-query-content') ||
+      path.includes('user-query-bubble') ||
+      el.closest?.('user-query') ||
+      el.closest?.('[id^="user-query-content"]')
+    );
+  }
+
+  function isGiantAppContainer(node, text = '') {
+    const tag = String(node.tagName || '').toLowerCase();
+    const s = attrClassText(node);
+    const path = getDomPath(node).toLowerCase();
+    const t = normalizeText(text || node.innerText || node.textContent || '');
+
+    if (tag === 'chat-app') return true;
+    if (tag === 'main') return true;
+    if (tag === 'bard-sidenav-container') return true;
+    if (tag === 'bard-sidenav-content') return true;
+
+    if (path.includes('chat-app#app-root')) return true;
+    if (s.includes('enable-lr26-markdown-styling')) return true;
+    if (s.includes('chat-app')) return true;
+
+    if (countPhrase(t, 'Siz şunu dediniz') > CONFIG.maxUserSaidCountPerBlock) return true;
+    if (countPhrase(t, 'Gemini şunu dedi') > CONFIG.maxUserSaidCountPerBlock) return true;
+
+    if (t.length > CONFIG.maxReasonableSingleBlockLength && countPhrase(t, 'Siz şunu dediniz') >= 2) return true;
+
+    return false;
+  }
+
+  function cleanNodeText(node) {
+    const clone = node.cloneNode(true);
+
+    const removeSelectors = [
+      'button',
+      'svg',
+      'mat-icon',
+      'mat-menu',
+      'nav',
+      'aside',
+      'header',
+      'footer',
+      '[role="button"]',
+      '[aria-label*="Copy"]',
+      '[aria-label*="copy"]',
+      '[aria-label*="Kopyala"]',
+      '[aria-label*="Edit"]',
+      '[aria-label*="edit"]',
+      '[aria-label*="Düzenle"]',
+      '[aria-label*="Share"]',
+      '[aria-label*="share"]',
+      '[aria-label*="Paylaş"]',
+      '[aria-label*="More"]',
+      '[aria-label*="Daha fazla"]',
+      '[data-testid*="copy"]',
+      '[data-test-id*="copy"]',
+      '[data-testid*="feedback"]',
+      '[data-test-id*="feedback"]',
+      '.mat-mdc-menu-panel',
+      '.mat-mdc-tooltip',
+      '.cdk-overlay-container'
+    ];
+
+    for (const selector of removeSelectors) {
+      clone.querySelectorAll(selector).forEach((x) => x.remove());
+    }
+
+    return normalizeText(clone.innerText || clone.textContent || '');
+  }
+
+  function getRole(node) {
+    let el = node;
+
+    for (let depth = 0; el && depth < 16; depth++, el = el.parentElement) {
+      const tag = String(el.tagName || '').toLowerCase();
+      const s = attrClassText(el);
+
+      if (
+        tag === 'user-query' ||
+        s.includes('user-query') ||
+        s.includes('query-text') ||
+        s.includes('user-prompt') ||
+        s.includes('user-query-content')
+      ) {
+        return 'USER';
+      }
+
+      if (
+        tag === 'model-response' ||
+        tag === 'message-content' ||
+        tag === 'response-content' ||
+        s.includes('model-response') ||
+        s.includes('message-content') ||
+        s.includes('response-content') ||
+        s.includes('model-generated')
+      ) {
+        return 'ASSISTANT';
+      }
+    }
+
+    const self = attrClassText(node);
+
+    if (node.tagName === 'PRE' || node.tagName === 'CODE') return 'CODE';
+
+    if (
+      self.includes('model') ||
+      self.includes('response') ||
+      self.includes('message-content')
+    ) {
+      return 'ASSISTANT_OR_VISIBLE';
+    }
+
+    return 'VISIBLE';
+  }
+
+  function findScrollContainer() {
+    const preferredSelectors = [
+      'infinite-scroller.chat-history',
+      '#chat-history infinite-scroller',
+      'main',
+      'bard-sidenav-content',
+      '[role="main"]',
+      '[class*="conversation"]',
+      '[class*="chat-history"]'
+    ];
+
+    const candidateSet = new Set();
+
+    for (const selector of preferredSelectors) {
+      document.querySelectorAll(selector).forEach((el) => candidateSet.add(el));
+    }
+
+    document.querySelectorAll('main, div, section, article, body, html, infinite-scroller').forEach((el) => {
+      candidateSet.add(el);
+    });
+
+    const scored = Array.from(candidateSet)
+      .map((el) => {
+        const textLength = normalizeText(el.innerText || el.textContent || '').length;
+        const scrollable = el.scrollHeight > el.clientHeight + 250;
+
+        const userCount = el.querySelectorAll(
+          'user-query, [id^="user-query-content"], [class*="user-query"], [class*="query-text"]'
+        ).length;
+
+        const assistantCount = el.querySelectorAll(
+          'model-response, message-content, response-content, [class*="model-response"], [class*="message-content"], [class*="response-content"]'
+        ).length;
+
+        const highLevel = preferredSelectors.some((sel) => {
+          try { return el.matches(sel); } catch { return false; }
+        });
+
+        const badLocal = isBadLocalUserScrollContainer(el);
+
+        const score =
+          (scrollable ? 100000000 : 0) +
+          (highLevel ? 60000000 : 0) +
+          userCount * 500000 +
+          assistantCount * 900000 +
+          Math.min(textLength, 250000) +
+          el.scrollHeight -
+          (badLocal ? 200000000 : 0);
+
+        return {
+          el,
+          score,
+          rejectedBadLocal: badLocal,
+          highLevel,
+          tag: el.tagName,
+          id: el.id || '',
+          className: typeof el.className === 'string' ? el.className.slice(0, 240) : '',
+          scrollTop: Math.round(el.scrollTop),
+          scrollHeight: Math.round(el.scrollHeight),
+          clientHeight: Math.round(el.clientHeight),
+          userCount,
+          assistantCount,
+          textLength,
+          domPath: getDomPath(el)
+        };
+      })
+      .filter((x) => {
+        if (x.rejectedBadLocal) return false;
+        if (x.scrollHeight <= x.clientHeight + 250) return false;
+        if (x.textLength < 20 && x.userCount === 0 && x.assistantCount === 0) return false;
+        return true;
+      })
+      .sort((a, b) => b.score - a.score);
+
+    log(
+      'SCROLL_CONTAINER_CANDIDATES_V5',
+      scored.slice(0, 10).map(({ el, ...rest }) => rest)
+    );
+
+    if (scored.length > 0) {
+      console.log('Selected scroll container V5:', scored[0]);
+      return scored[0].el;
+    }
+
+    const fallback = document.scrollingElement || document.documentElement;
+
+    log('SCROLL_CONTAINER_FALLBACK_V5', {
+      scrollHeight: fallback.scrollHeight,
+      clientHeight: fallback.clientHeight
+    });
+
+    return fallback;
+  }
+
+  function getScrollTop(container) {
+    if (container === document.body || container === document.documentElement) {
+      return window.scrollY || document.documentElement.scrollTop || document.body.scrollTop || 0;
+    }
+    return container.scrollTop;
+  }
+
+  function setScrollTop(container, value) {
+    const target = Math.max(0, Math.round(value));
+
+    if (container === document.body || container === document.documentElement) {
+      window.scrollTo(0, target);
+      document.documentElement.scrollTop = target;
+      document.body.scrollTop = target;
+    } else {
+      container.scrollTop = target;
+    }
+  }
+
+  function getMaxScrollTop(container) {
+    return Math.max(0, container.scrollHeight - container.clientHeight);
+  }
+
+  function getContainerRect(container) {
+    if (container === document.body || container === document.documentElement) {
+      return { top: 0, bottom: window.innerHeight };
+    }
+    return container.getBoundingClientRect();
+  }
+
+  function isVisibleEnough(el, container) {
+    const rect = el.getBoundingClientRect();
+    const cRect = getContainerRect(container);
+    const b = CONFIG.visibilityBufferPx;
+
+    return (
+      rect.width > 20 &&
+      rect.height > 5 &&
+      rect.bottom >= cRect.top - b &&
+      rect.top <= cRect.bottom + b
+    );
+  }
+
+  function getTurnRoots(container) {
+    const selectors = [
+      'user-query',
+      'model-response',
+      'message-content',
+      'response-content',
+      '[id^="user-query-content"]',
+      '[id^="model-response"]',
+      '[class*="model-response"]',
+      '[class*="message-content"]',
+      '[class*="response-content"]'
+    ];
+
+    const set = new Set();
+
+    for (const selector of selectors) {
+      document.querySelectorAll(selector).forEach((node) => {
+        if (!isVisibleEnough(node, container)) return;
+
+        const text = cleanNodeText(node);
+        if (isNoiseText(text)) return;
+        if (isGiantAppContainer(node, text)) return;
+
+        const genericPage =
+          (text.includes('Recent') || text.includes('Son')) &&
+          (text.includes('New chat') || text.includes('Yeni sohbet')) &&
+          text.includes('Gemini');
+
+        if (genericPage) return;
+
+        set.add(node);
+      });
+    }
+
+    return Array.from(set);
+  }
+
+  function removeNestedSameRoleKeepSmallest(nodes) {
+    return nodes.filter((node) => {
+      const role = getRole(node);
+      const nodeText = cleanNodeText(node);
+
+      if (isGiantAppContainer(node, nodeText)) return false;
+
+      for (const other of nodes) {
+        if (node === other) continue;
+        if (!node.contains(other)) continue;
+
+        const otherRole = getRole(other);
+        if (role !== otherRole) continue;
+
+        const otherText = cleanNodeText(other);
+        if (!otherText) continue;
+
+        const nodeCanon = canonicalForDedupe(nodeText);
+        const otherCanon = canonicalForDedupe(otherText);
+
+        // If parent and child are effectively the same answer, drop parent.
+        if (
+          nodeCanon === otherCanon ||
+          nodeCanon.includes(otherCanon) ||
+          otherCanon.includes(nodeCanon)
+        ) {
+          return false;
+        }
+
+        if (nodeText.length > otherText.length * 1.25) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+  }
+
+  function extractVisibleBlocks(container) {
+    const roots = removeNestedSameRoleKeepSmallest(getTurnRoots(container));
+    const scrollTop = getScrollTop(container);
+    const cRect = getContainerRect(container);
+
+    const blocks = [];
+
+    for (const node of roots) {
+      let text = cleanNodeText(node);
+      if (isNoiseText(text)) continue;
+      if (isGiantAppContainer(node, text)) continue;
+
+      const rect = node.getBoundingClientRect();
+      const absTop = Math.round(scrollTop + rect.top - cRect.top);
+      const role = getRole(node);
+
+      text = stripGeminiPrefixes(text);
+
+      if (isNoiseText(text)) continue;
+
+      blocks.push({
+        role,
+        text,
+        hash: hashText(text),
+        canon: canonicalForDedupe(text),
+        textLength: text.length,
+        absTop,
+        rectTop: Math.round(rect.top),
+        rectBottom: Math.round(rect.bottom),
+        scrollTop: Math.round(scrollTop),
+        tag: node.tagName,
+        selectorHint: String(node.getAttribute('data-testid') || node.getAttribute('data-test-id') || node.className || node.tagName).slice(0, 260),
+        domPath: getDomPath(node),
+        preview: preview(text)
+      });
+    }
+
+    return blocks.sort((a, b) => a.absTop - b.absTop || a.rectTop - b.rectTop);
+  }
+
+  function addBlocks(collected, stickyCounter, blocks) {
+    let added = 0;
+    let updated = 0;
+    let skippedSticky = 0;
+
+    for (const block of blocks) {
+      const stickyKey = `${block.hash}|${block.textLength}`;
+      stickyCounter.set(stickyKey, (stickyCounter.get(stickyKey) || 0) + 1);
+
+      if (
+        block.textLength <= CONFIG.stickyShortTextLimit &&
+        stickyCounter.get(stickyKey) >= CONFIG.stickySeenLimit
+      ) {
+        skippedSticky++;
+        continue;
+      }
+
+      const posBucket = Math.round(block.absTop / 1200);
+
+      const key = [
+        block.role,
+        block.hash,
+        block.textLength,
+        posBucket
+      ].join('|');
+
+      if (!collected.has(key)) {
+        collected.set(key, {
+          ...block,
+          firstSeenScrollTop: block.scrollTop,
+          lastSeenScrollTop: block.scrollTop,
+          seenCount: 1
+        });
+        added++;
+      } else {
+        const old = collected.get(key);
+        old.lastSeenScrollTop = block.scrollTop;
+        old.seenCount++;
+        updated++;
+      }
+    }
+
+    return { added, updated, skippedSticky };
+  }
+
+  function roleBreakdown(items) {
+    return items.reduce((acc, x) => {
+      acc[x.role] = (acc[x.role] || 0) + 1;
+      return acc;
+    }, {});
+  }
+
+  function finalDedupe(items) {
+    const sorted = items.slice().sort((a, b) => a.absTop - b.absTop);
+    const kept = [];
+
+    for (const item of sorted) {
+      const itemCanon = canonicalForDedupe(item.text);
+
+      let duplicateIndex = -1;
+
+      for (let i = 0; i < kept.length; i++) {
+        const old = kept[i];
+
+        if (old.role !== item.role) continue;
+        if (Math.abs(old.absTop - item.absTop) > CONFIG.duplicateAbsTopTolerance) continue;
+
+        const oldCanon = canonicalForDedupe(old.text);
+
+        const same =
+          oldCanon === itemCanon ||
+          oldCanon.includes(itemCanon) ||
+          itemCanon.includes(oldCanon);
+
+        if (same) {
+          duplicateIndex = i;
+          break;
+        }
+      }
+
+      if (duplicateIndex === -1) {
+        kept.push({ ...item });
+      } else {
+        const old = kept[duplicateIndex];
+
+        // Prefer cleaner text:
+        // 1. Without "Gemini şunu dedi" / "Siz şunu dediniz"
+        // 2. Shorter if canonical content is the same
+        const oldHasPrefix = /^Gemini\s*şunu\s*dedi:|^Siz\s*şunu\s*dediniz:/i.test(old.text);
+        const newHasPrefix = /^Gemini\s*şunu\s*dedi:|^Siz\s*şunu\s*dediniz:/i.test(item.text);
+
+        const preferNew =
+          (oldHasPrefix && !newHasPrefix) ||
+          (canonicalForDedupe(old.text) === itemCanon && item.text.length < old.text.length);
+
+        if (preferNew) {
+          kept[duplicateIndex] = { ...item, seenCount: (old.seenCount || 1) + (item.seenCount || 1) };
+        } else {
+          old.seenCount = (old.seenCount || 1) + (item.seenCount || 1);
+        }
+      }
+    }
+
+    return kept.map((x, index) => ({ ...x, index }));
+  }
+
+  function downloadFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+  }
+
+  function stamp() {
+    const d = new Date();
+
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+
+    return `${yyyy}${mm}${dd}_${hh}${mi}${ss}`;
+  }
+
+  async function main() {
+    console.log('Gemini Conversation Exporter SAFE v5 started.');
+    console.log('No auto-click. Removes model-response / message-content duplicates.');
+    console.log('Stop with: window.__GEMINI_EXPORT_STOP__ = true');
+
+    const container = findScrollContainer();
+    const collected = new Map();
+    const stickyCounter = new Map();
+
+    const maxTop = getMaxScrollTop(container);
+
+    console.log('Initial scroll info V5:', {
+      selectedTag: container.tagName,
+      selectedClass: typeof container.className === 'string' ? container.className.slice(0, 180) : '',
+      selectedPath: getDomPath(container),
+      scrollTop: Math.round(getScrollTop(container)),
+      scrollHeight: Math.round(container.scrollHeight),
+      clientHeight: Math.round(container.clientHeight),
+      maxScrollTop: Math.round(maxTop)
+    });
+
+    log('INITIAL_SCROLL_INFO_V5', {
+      selectedTag: container.tagName,
+      selectedClass: typeof container.className === 'string' ? container.className.slice(0, 500) : '',
+      selectedPath: getDomPath(container),
+      scrollTop: Math.round(getScrollTop(container)),
+      scrollHeight: Math.round(container.scrollHeight),
+      clientHeight: Math.round(container.clientHeight),
+      maxScrollTop: Math.round(maxTop),
+      stepPx: CONFIG.stepPx
+    });
+
+    setScrollTop(container, maxTop);
+    await sleep(900);
+
+    let lastScrollTop = getScrollTop(container);
+    let stuckRounds = 0;
+
+    for (let round = 1; round <= CONFIG.maxRounds; round++) {
+      if (window.__GEMINI_EXPORT_STOP__) {
+        console.warn('Manual stop requested.');
+        break;
+      }
+
+      const current = getScrollTop(container);
+      const blocks = extractVisibleBlocks(container);
+      const result = addBlocks(collected, stickyCounter, blocks);
+
+      const totalItems = Array.from(collected.values());
+      const visibleRoles = roleBreakdown(blocks);
+      const totalRoles = roleBreakdown(totalItems);
+
+      console.log(
+        `[GEMINI SAFE V5 ${round}] scroll=${Math.round(current)}/${Math.round(maxTop)} blocks=${blocks.length} added=${result.added} updated=${result.updated} stickySkip=${result.skippedSticky} total=${collected.size} roles=${JSON.stringify(totalRoles)}`
+      );
+
+      if (round % 10 === 0 || result.added > 0) {
+        console.log('  first:', blocks[0] ? `[${blocks[0].role}] ${blocks[0].preview}` : 'none');
+        console.log('  last :', blocks[blocks.length - 1] ? `[${blocks[blocks.length - 1].role}] ${blocks[blocks.length - 1].preview}` : 'none');
+      }
+
+      log('SCAN_ROUND_V5', {
+        round,
+        scrollTop: Math.round(current),
+        maxTop: Math.round(maxTop),
+        blockCount: blocks.length,
+        result,
+        visibleRoles,
+        totalRoles,
+        first: blocks[0]?.preview || '',
+        last: blocks[blocks.length - 1]?.preview || ''
+      });
+
+      if (current <= 0) {
+        await sleep(700);
+        const topBlocks = extractVisibleBlocks(container);
+        const topResult = addBlocks(collected, stickyCounter, topBlocks);
+
+        console.log(
+          `[TOP FINAL V5] blocks=${topBlocks.length} added=${topResult.added} updated=${topResult.updated} total=${collected.size}`
+        );
+        break;
+      }
+
+      const target = Math.max(0, current - CONFIG.stepPx);
+      setScrollTop(container, target);
+      await sleep(CONFIG.waitMs);
+
+      const after = getScrollTop(container);
+
+      if (Math.abs(after - lastScrollTop) < 5) {
+        stuckRounds++;
+      } else {
+        stuckRounds = 0;
+      }
+
+      if (stuckRounds >= 14) {
+        console.warn('Scroll seems stuck. Stopping scan.');
+        break;
+      }
+
+      lastScrollTop = after;
+    }
+
+    let items = Array.from(collected.values())
+      .filter((x) => !isNoiseText(x.text))
+      .filter((x) => !isGiantAppContainer({ tagName: x.tag, className: x.selectorHint }, x.text))
+      .sort((a, b) => a.absTop - b.absTop)
+      .map((x, index) => ({
+        index,
+        role: x.role,
+        text: stripGeminiPrefixes(x.text),
+        textLength: stripGeminiPrefixes(x.text).length,
+        hash: hashText(stripGeminiPrefixes(x.text)),
+        absTop: x.absTop,
+        seenCount: x.seenCount,
+        selectorHint: x.selectorHint,
+        domPath: x.domPath
+      }));
+
+    const beforeDedupeCount = items.length;
+    items = finalDedupe(items);
+    const afterDedupeCount = items.length;
+
+    const finalRoles = roleBreakdown(items);
+
+    const meta = {
+      exportedAt: new Date().toISOString(),
+      pageTitle: document.title,
+      pageUrl: location.href,
+      mode: 'gemini-conversation-safe-v5-deduped',
+      itemCount: items.length,
+      beforeDedupeCount,
+      afterDedupeCount,
+      removedDuplicateCount: beforeDedupeCount - afterDedupeCount,
+      roleBreakdown: finalRoles,
+      scrollHeight: Math.round(container.scrollHeight),
+      clientHeight: Math.round(container.clientHeight),
+      maxScrollTop: Math.round(getMaxScrollTop(container)),
+      selectedContainer: {
+        tag: container.tagName,
+        id: container.id || '',
+        className: typeof container.className === 'string' ? container.className.slice(0, 500) : '',
+        domPath: getDomPath(container)
+      },
+      config: CONFIG
+    };
+
+    const txt = items
+      .map((item) => `${item.role}:\n${item.text}\n`)
+      .join('\n---\n\n');
+
+    const md = [
+      '# Gemini Conversation Export SAFE v5',
+      '',
+      `- Exported at: ${meta.exportedAt}`,
+      `- Item count: ${meta.itemCount}`,
+      `- Before dedupe: ${meta.beforeDedupeCount}`,
+      `- Removed duplicates: ${meta.removedDuplicateCount}`,
+      `- Role breakdown: ${JSON.stringify(meta.roleBreakdown)}`,
+      `- Page title: ${meta.pageTitle}`,
+      `- Page URL: ${meta.pageUrl}`,
+      '',
+      '> V5 removes duplicate model-response/message-content pairs and strips Gemini UI prefixes.',
+      '',
+      '---',
+      '',
+      ...items.map((item) => [
+        `## ${item.index + 1}. ${item.role}`,
+        '',
+        item.text,
+        '',
+        '---',
+        ''
+      ].join('\n'))
+    ].join('\n');
+
+    const debug = {
+      meta,
+      debugLog,
+      stickyCounterTop: Array.from(stickyCounter.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 50)
+    };
+
+    const base = `gemini_export_safe_v5_${stamp()}`;
+
+    downloadFile(`${base}.txt`, txt, 'text/plain;charset=utf-8');
+    downloadFile(`${base}.md`, md, 'text/markdown;charset=utf-8');
+    downloadFile(`${base}.json`, JSON.stringify({ meta, items }, null, 2), 'application/json;charset=utf-8');
+
+    if (CONFIG.exportDebug) {
+      downloadFile(`${base}_debug.json`, JSON.stringify(debug, null, 2), 'application/json;charset=utf-8');
+    }
+
+    console.log('Gemini export SAFE v5 completed.');
+    console.log('Base filename:', base);
+    console.log('Item count:', items.length);
+    console.log('Before dedupe:', beforeDedupeCount);
+    console.log('Removed duplicates:', beforeDedupeCount - afterDedupeCount);
+    console.log('Role breakdown:', finalRoles);
+    console.log('Selected container:', meta.selectedContainer);
+    console.log('First 5:', items.slice(0, 5));
+    console.log('Last 5:', items.slice(-5));
+  }
+
+  try {
+    await main();
+  } catch (err) {
+    console.error('Gemini exporter failed:', err);
+
+    const fail = {
+      exportedAt: new Date().toISOString(),
+      error: {
+        name: err?.name || 'Error',
+        message: err?.message || String(err),
+        stack: err?.stack || ''
+      },
+      debugLog
+    };
+
+    downloadFile(
+      `gemini_export_safe_v5_failed_${stamp()}.json`,
+      JSON.stringify(fail, null, 2),
+      'application/json;charset=utf-8'
+    );
+  }
+})();
